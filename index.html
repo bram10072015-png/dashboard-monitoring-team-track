@@ -236,6 +236,19 @@
   .drop input{display:none}
   .parse-report{background:var(--panel2);border-radius:10px;padding:12px 14px;font-family:"JetBrains Mono",monospace;font-size:12.5px;margin-top:14px;display:none;white-space:pre-wrap}
   .modal-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:18px;flex-wrap:wrap}
+  /* ---------- PIN gate for Excel upload ---------- */
+  .pin-card{max-width:420px;text-align:left}
+  .pin-lock{width:48px;height:48px;border-radius:12px;background:var(--amber-soft);border:1px solid var(--line2);display:grid;place-items:center;margin-bottom:14px;color:var(--amber-ink)}
+  .pin-lock svg{width:22px;height:22px}
+  .pin-field{margin-top:16px}
+  .pin-field label{display:block;font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--ink2);margin-bottom:7px}
+  .pin-input{width:100%;background:var(--panel2);border:1.5px solid var(--line2);border-radius:11px;color:var(--ink);font-family:"JetBrains Mono",monospace;font-size:22px;font-weight:700;letter-spacing:.45em;text-align:center;padding:13px 12px 13px 20px;outline:0;transition:border-color .15s}
+  .pin-input::placeholder{color:var(--ink3);letter-spacing:.35em;font-size:18px}
+  .pin-input:focus{border-color:var(--amber)}
+  .pin-input.error{border-color:var(--red)}
+  .pin-error{display:none;margin-top:10px;background:var(--red-soft);color:var(--red);border-radius:8px;padding:9px 12px;font-size:13px;font-weight:600;line-height:1.45}
+  .pin-error.show{display:block}
+  .pin-hint{font-size:12.5px;color:var(--ink3);margin-top:10px;line-height:1.5}
   .foot{margin-top:36px;border-top:1px solid var(--line);padding-top:14px;color:var(--ink3);font-size:12.5px;display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}
   @media(max-width:560px){
     .searchbox{flex-wrap:wrap;padding-bottom:8px}
@@ -622,6 +635,27 @@
   </div>
   <div class="drawer-body" id="drawerBody"></div>
 </aside>
+
+<!-- PIN GATE MODAL (only for local Excel upload) -->
+<div class="modal" id="pinModal" role="dialog" aria-modal="true" aria-labelledby="pinTitle">
+  <div class="modal-card pin-card">
+    <div class="pin-lock" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+    </div>
+    <h2 id="pinTitle">Upload Terkunci — Masukkan PIN</h2>
+    <p>Fitur <b>Update dari Excel</b> hanya untuk pemilik dashboard. Masukkan PIN 6 digit untuk membuka upload di sesi ini.</p>
+    <div class="pin-field">
+      <label for="pinInput">PIN Upload</label>
+      <input class="pin-input" id="pinInput" type="password" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="••••••" aria-describedby="pinError" />
+      <div class="pin-error" id="pinError" role="alert">PIN salah. Coba lagi — file Excel tidak akan dibuka sebelum PIN benar.</div>
+      <p class="pin-hint">Setelah PIN benar, upload terbuka sampai tab ini ditutup. Tombol lain (export, tracing, Plot Eksekusi, muat ulang Excel repo) tetap bebas tanpa PIN.</p>
+    </div>
+    <div class="modal-actions">
+      <button class="btn" id="btnPinCancel" type="button">Batal</button>
+      <button class="btn primary" id="btnPinOpen" type="button">Buka Upload</button>
+    </div>
+  </div>
+</div>
 
 <!-- UPLOAD MODAL -->
 <div class="modal" id="uploadModal" role="dialog" aria-modal="true" aria-labelledby="upTitle">
@@ -1443,15 +1477,78 @@ $('#btnGotoPlot').addEventListener('click', ()=>{ document.getElementById('plotS
 $('#btnExport').addEventListener('click', exportCSV);
 $('#drawerClose').addEventListener('click', closeTrace);
 $('#scrim').addEventListener('click', closeTrace);
-document.addEventListener('keydown', e=>{ if(e.key==='Escape'){ closeTrace(); $('#uploadModal').classList.remove('open'); } });
-$('#btnUpload').addEventListener('click', ()=> $('#uploadModal').classList.add('open'));
+/* ---------- PIN gate: only guards the local Excel upload ----------
+   The PIN itself is never stored in the page. Only its SHA-256 hash is
+   kept here and the entered PIN is hashed with crypto.subtle and
+   compared against that hash. A correct PIN unlocks upload for this
+   browser session only (sessionStorage flag). */
+const UPLOAD_PIN_HASH = '4cc8f4d609b717356701c57a03e737e5ac8fe885da8c7163d3de47e01849c635';
+const UPLOAD_UNLOCK_KEY = 'dh_upload_unlocked_v1';
+let uploadUnlockedMem = false;
+function isUploadUnlocked(){
+  if(uploadUnlockedMem) return true;
+  try{ return sessionStorage.getItem(UPLOAD_UNLOCK_KEY)==='1'; }catch(e){ return false; }
+}
+function setUploadUnlocked(){
+  uploadUnlockedMem = true;
+  try{ sessionStorage.setItem(UPLOAD_UNLOCK_KEY,'1'); }catch(e){}
+}
+async function sha256Hex(text){
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(buf)).map(b=> b.toString(16).padStart(2,'0')).join('');
+}
+function openPinModal(){
+  const inp = $('#pinInput'), err = $('#pinError');
+  inp.value=''; inp.classList.remove('error'); err.classList.remove('show');
+  $('#pinModal').classList.add('open');
+  setTimeout(()=>{ try{ inp.focus(); }catch(e){} }, 40);
+}
+function closePinModal(){ $('#pinModal').classList.remove('open'); }
+function showPinError(){
+  const inp = $('#pinInput'), err = $('#pinError');
+  inp.classList.add('error'); err.classList.add('show'); inp.value='';
+  try{ inp.focus(); }catch(e){}
+}
+async function tryUnlockPin(){
+  const btn = $('#btnPinOpen');
+  const val = ($('#pinInput').value || '').trim();
+  if(!/^\d{6}$/.test(val)){ showPinError(); return; }
+  btn.disabled = true; btn.textContent = 'Memeriksa…';
+  try{
+    const h = await sha256Hex(val);
+    if(h === UPLOAD_PIN_HASH){
+      setUploadUnlocked();
+      closePinModal();
+      $('#uploadModal').classList.add('open');
+    } else {
+      showPinError();
+    }
+  }catch(e){
+    showPinError();
+  }finally{
+    btn.disabled = false; btn.textContent = 'Buka Upload';
+  }
+}
+function requireUploadUnlock(){
+  if(isUploadUnlocked()) return true;
+  $('#uploadModal').classList.remove('open');
+  openPinModal();
+  return false;
+}
+$('#btnPinCancel').addEventListener('click', closePinModal);
+$('#btnPinOpen').addEventListener('click', tryUnlockPin);
+$('#pinInput').addEventListener('keydown', e=>{ if(e.key==='Enter'){ e.preventDefault(); tryUnlockPin(); } });
+$('#pinInput').addEventListener('input', e=>{ e.target.value = e.target.value.replace(/\D/g,'').slice(0,6); $('#pinError').classList.remove('show'); e.target.classList.remove('error'); });
+$('#pinModal').addEventListener('click', e=>{ if(e.target === $('#pinModal')) closePinModal(); });
+document.addEventListener('keydown', e=>{ if(e.key==='Escape'){ closeTrace(); $('#uploadModal').classList.remove('open'); closePinModal(); } });
+$('#btnUpload').addEventListener('click', ()=>{ if(isUploadUnlocked()){ $('#uploadModal').classList.add('open'); } else { openPinModal(); } });
 $('#btnCloseModal').addEventListener('click', ()=> $('#uploadModal').classList.remove('open'));
-$('#btnPick').addEventListener('click', ()=> $('#fileInput').click());
-$('#fileInput').addEventListener('change', e=>{ if(e.target.files[0]) handleFile(e.target.files[0]); e.target.value=''; });
+$('#btnPick').addEventListener('click', ()=>{ if(!requireUploadUnlock()) return; $('#fileInput').click(); });
+$('#fileInput').addEventListener('change', e=>{ const f=e.target.files[0]; e.target.value=''; if(!f) return; if(!requireUploadUnlock()) return; handleFile(f); });
 const dz = $('#dropZone');
 ['dragover','dragenter'].forEach(ev=> dz.addEventListener(ev, e=>{ e.preventDefault(); dz.classList.add('over'); }));
 ['dragleave','drop'].forEach(ev=> dz.addEventListener(ev, e=>{ e.preventDefault(); dz.classList.remove('over'); }));
-dz.addEventListener('drop', e=>{ const f=e.dataTransfer.files[0]; if(f) handleFile(f); });
+dz.addEventListener('drop', e=>{ const f=e.dataTransfer.files[0]; if(!f) return; if(!requireUploadUnlock()) return; handleFile(f); });
 $('#btnRestore').addEventListener('click', ()=>{ setData(JSON.parse(JSON.stringify(BAKED.rows)), BAKED.fleet); setDataSource('baked'); resetFilters(false); populateFilters(); renderAll(); renderExamples(); const rep=$('#parseReport'); rep.style.display='block'; rep.textContent='Data bawaan (MASTER_INSPECTION_TRACK.xlsx terakhir) dikembalikan.'; });
 document.querySelectorAll('.js-reload-repo').forEach(b=> b.addEventListener('click', ()=> loadRepoExcel()));
 $('#btnDownloadHtml').addEventListener('click', downloadSelfHTML);
